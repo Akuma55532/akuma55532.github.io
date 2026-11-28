@@ -65,3 +65,22 @@ launch
 
 那么其中最主要的节点就是`ego_planner_node`,`traj_server`,`waypoint_generator`这三个。
 
+### ego的局部规划器
+
+- 首次规划时，`planFromGlobalTraj()` 使用 `odom_pos_` 和 `odom_vel_` 作为起始状态，见 `src/planner/plan_manage/src/ego_replan_fsm.cpp:618`。
+
+- 后续重规划时，`planFromCurrentTraj()` 根据当前时间计算 `t_cur`，再从上一条轨迹求位置、速度和加速度作为新起始状态，见 `src/planner/plan_manage/src/ego_replan_fsm.cpp:656`。它没有用当前里程计纠正轨迹跟踪误差。
+
+- `EXEC_TRAJ` 状态中的位置判断也来自轨迹采样值，而非 `odom_pos_`；当轨迹时间走完且局部目标为全局目标时，状态机会返回 `WAIT_TARGET`，见 `src/planner/plan_manage/src/ego_replan_fsm.cpp:545`。因此，日志最后回到 WAIT_TARGET 不代表无人机实际到达了目标。
+
+那他为什么最后又不 `replan` 了，直接进入了一个长时间的 `exec_traj` ，然后超时之后就 `wait` 了?
+
+这是因为代码在规划轨迹的位置接近终点后，会主动停止常规重规划，等待当前轨迹播放结束。这里判断的仍然是轨迹上的位置，不是无人机的真实位置。
+
+具体过程在 `src/planner/plan_manage/src/ego_replan_fsm.cpp:545`：
+1. 每次进入 `EXEC_TRAJ`，先根据当前时间在轨迹上计算预测位置 `pos`。
+2. 常规重规划需要同时满足：
+   - `pos` 距离目标大于 `no_replan_thresh_`；
+   - 当前轨迹已运行时间大于 `replan_thresh_`。
+3. 当轨迹上的 `pos` 进入目标附近的“不重规划区域”后，距离条件不再满足，状态就一直保持 `EXEC_TRAJ`。如果没有触发安全碰撞重规划，就不会再看到 `REPLAN_TRAJ`。
+4. 当局部目标已经是最终目标，且当前轨迹的运行时间接近其总时长时，状态机直接进入 `WAIT_TARGET`，没有检查真实里程计是否到达。

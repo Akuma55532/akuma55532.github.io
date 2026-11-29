@@ -8,6 +8,8 @@ tags:
 
 # linux开发板启动
 
+参考视频：[从裸机到内核就绪，Linux启动过程可视化！](https://www.bilibili.com/video/BV1yp4w6JEMS/?spm_id_from=333.1387.favlist.content.click&vd_source=f8aeadf384af33300290ce06d61fb961)
+
 可以把 ARM 开发板从上电到出现登录界面的过程分成 5 个大阶段。划分依据是当前谁在运行、它要完成什么任务、它把控制权交给谁。其中前两步属于平台启动，Linux 内核从第 3 步开始运行。
 
 | 阶段 | 谁在运行 | 主要工作 | 怎么判断进度 |

@@ -39,6 +39,13 @@ tags:
 
 ## 阶段2 引导加载器
 
-MLO工作结束之后，将控制权交给第二阶段引导程序(U-Boot)，U-Boot的大小比较大，而外部RAM也已经可以使用，MLO直接将U-Boot加载到外部RAM开始用作，完成最后的初始化工作，为linux内核的加载做好准备。
+沿用上面从 SD 卡启动的例子，MLO 初始化 DDR，把 U-Boot 主程序从 SD 卡读入 DDR，然后跳到它的入口。串口出现 U-Boot 主程序的版本横幅，说明 CPU 已经开始运行 U-Boot。接下来以 ARM64 开发板上的 U-Boot 为例，看它怎样启动 Linux。
+
+1. **选定启动项。** U-Boot 按自己的板级配置初始化需要的外设。自动启动倒计时结束后，它执行 `bootcmd` 指定的命令。例如，板子可以配置成从 SD 卡的启动分区读取 `extlinux/extlinux.conf`，再按选中的条目找到内核和设备树。想知道手里的板子实际走哪条路径，可以在倒计时时按键进入 U-Boot 命令行，用 `printenv bootcmd` 查看起点。
+2. **把启动文件读入 DDR。** 对于使用设备树的 ARM64 系统，常见的文件有内核镜像 `Image` 和与板型匹配的设备树 `.dtb`。设备树描述内存、串口、存储控制器等硬件，后面 Linux 会用它识别这块板子。如果启动项指定了外部 initramfs，U-Boot 也会把它读入 DDR。这些文件在内存中各占一段空间，加载地址和大小常能在串口日志里看到。
+3. **准备 Linux 的启动参数。** 例如 `console=ttyAMA0 root=UUID=... rootfstype=ext4`，分别告诉 Linux 用哪个控制台、去哪里找最终根文件系统，以及根文件系统的类型。在设备树启动路径上，U-Boot 把最终命令行放进设备树的 `/chosen/bootargs`；如果加载了外部 initramfs，也会在 `/chosen` 中记录它的内存范围。这里的启动分区和最终根分区可以不同。比如 U-Boot 已经从 SD 卡读到了内核，但传入的根分区 UUID 写错了，故障仍然可能到阶段 4 才表现出来。
+4. **跳到内核入口。** 对于 ARM64 的 `Image`，U-Boot 常用 `booti` 完成交接，按 ARM64 启动约定把设备树的物理地址放进寄存器 `x0`。串口上的 `Starting kernel ...` 由 U-Boot 打印，说明它已经走到交接前。下一步如果看到 `Booting Linux on physical CPU` 或 `Linux version ...`，就有了来自 Linux 自身的执行证据。如果停在两者之间，除了检查镜像和设备树，还要核对 `console=` 指定的串口，因为切换到内核后，串口输出由 Linux 接管。
+
+联系当前的 QEMU 实验，`run.sh` 里的 `-kernel Image`、`-initrd initramfs.cpio.gz`、`-append 'console=ttyAMA0 rdinit=/init'`，分别指定了内核、初始根文件系统镜像和内核命令行。这次由 QEMU 直接安排内核启动，所以串口日志从 Linux 开始。进入 shell 后执行 `cat /proc/cmdline`，就能核对 Linux 实际收到的参数。
 
 ## 阶段3 内核初始化

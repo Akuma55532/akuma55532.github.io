@@ -48,6 +48,61 @@ tags:
 3. **准备 Linux 的启动参数。** 例如 `console=ttyAMA0 root=UUID=... rootfstype=ext4`，分别告诉 Linux 用哪个控制台、去哪里找最终根文件系统，以及根文件系统的类型。在设备树启动路径上，U-Boot 把最终命令行放进设备树的 `/chosen/bootargs`；如果加载了外部 initramfs，也会在 `/chosen` 中记录它的内存范围。这里的启动分区和最终根分区可以不同。比如 U-Boot 已经从 SD 卡读到了内核，但传入的根分区 UUID 写错了，故障仍然可能到阶段 4 才表现出来。
 4. **跳到内核入口。** 对于 ARM64 的 `Image`，U-Boot 常用 `booti` 完成交接，按 ARM64 启动约定把设备树的物理地址放进寄存器 `x0`。串口上的 `Starting kernel ...` 由 U-Boot 打印，说明它已经走到交接前。下一步如果看到 `Booting Linux on physical CPU` 或 `Linux version ...`，就有了来自 Linux 自身的执行证据。如果停在两者之间，除了检查镜像和设备树，还要核对 `console=` 指定的串口，因为切换到内核后，串口输出由 Linux 接管。
 
-联系当前的 QEMU 实验，`run.sh` 里的 `-kernel Image`、`-initrd initramfs.cpio.gz`、`-append 'console=ttyAMA0 rdinit=/init'`，分别指定了内核、初始根文件系统镜像和内核命令行。这次由 QEMU 直接安排内核启动，所以串口日志从 Linux 开始。进入 shell 后执行 `cat /proc/cmdline`，就能核对 Linux 实际收到的参数。
+**SD 卡上要放什么？** 如果整条链都从 SD 卡启动，卡上要有 SoC 规定的第一阶段加载程序（部分平台称为 MLO）、U-Boot、内核、设备树和根文件系统。前两者也可以在板载 SPI Flash 中。内核和设备树可以分别存放或一起打包，根文件系统通常直接做成卡上的 ext4 分区。是否需要单独的 initramfs 取决于挂根方式。
+
+**设备树和控制权是什么关系？** 可以把交接想成换司机：设备树是提前放好的车辆说明书，`x0` 告诉接班司机去哪里找它，跳转到内核入口才是换司机的时刻。如果 U-Boot 因缺少 DTB 而中止，CPU 仍在运行 U-Boot；如果已经跳转，但 DTB 地址无效，CPU 可能已经执行了 Linux 指令，随后在打印第一条日志前就停住。
 
 ## 阶段3 内核初始化
+
+在前两轮 QEMU 实验中，QEMU 都把 ARM64 内核放入 RAM，生成与虚拟板匹配的设备树，然后直接启动内核。看到 `Linux version ...` 后，接着看它发现了哪些设备。比如第二轮的 `virtio_blk ... [vda]` 表示内核已经发现虚拟磁盘，此时还要等挂根日志才能确认 ext4 可用。
+
+### QEMU 启动命令和控制台
+
+```bash
+exec qemu-system-aarch64 -machine virt -cpu cortex-a57 -m 512M -nographic \
+  -kernel Image -initrd initramfs.cpio.gz -append 'console=ttyAMA0 rdinit=/init'
+```
+
+| 参数 | 在第一轮实验中的作用 |
+|---|---|
+| `exec qemu-system-aarch64` | 让宿主机上运行脚本的进程执行 ARM64 整机模拟器。行末的反斜杠用于续行。 |
+| `-machine virt`、`-cpu cortex-a57`、`-m 512M` | 分别选择虚拟板型、CPU 型号和 512 MiB 内存。 |
+| `-nographic` | 关闭图形显示，将虚拟串口接到当前宿主机终端。 |
+| `-kernel Image`、`-initrd initramfs.cpio.gz` | 指定内核和初始根文件系统归档。QEMU 将两者放入 RAM，内核负责解包归档。 |
+| `-append 'console=ttyAMA0 rdinit=/init'` | 把引号内的文字传给内核，指定 Linux 控制台和 initramfs 中的第一个用户程序。 |
+
+真实板子的串口控制器通常由芯片厂商在 SoC 的 `.dtsi` 中描述，板级开发人员再按原理图在 `.dts` 中配置引脚和默认输出。QEMU 则按 `virt` 的硬件模型生成设备树。本实验可用三条命令分别核对硬件路径、启动参数和最终启用的控制台：
+
+```sh
+cat /proc/device-tree/chosen/stdout-path; echo
+cat /proc/cmdline
+cat /sys/class/tty/console/active
+```
+
+`/proc/cmdline` 是本次内核命令行的只读记录。第一轮实测去掉整个 `-append` 后，它只输出空行，串口仍出现 shell：设备树的默认输出指向 `/pl011@9000000`，活动控制台包含 `ttyAMA0`，而内核默认就会尝试执行 initramfs 中的 `/init`。
+
+## 阶段4 建立根文件系统并启动 PID 1
+
+两轮实验的内核都在 RAM 中执行。“从内存启动”和“从磁盘启动”在这里描述的是 **根目录 `/` 从哪里来**。
+
+| 观察点 | 第一轮：内存根文件系统 | 第二轮：直接挂载磁盘 |
+|---|---|---|
+| 根从哪里来 | 内核把 initramfs 解包到内存中的 `rootfs`。 | QEMU 用 `-drive` 和 `-device virtio-blk-device` 接入 `rootfs.ext4`。整块盘直接格式化为 ext4，内核按 `root=/dev/vda rootfstype=ext4 rw` 挂根。 |
+| 谁是 PID 1 | 内核执行 `/init`。脚本把输入输出接到 `/dev/console`，挂载 `/proc` 和 `/sys`，最后用 `exec /bin/sh -i` 让交互式 shell 接替它，PID 仍为 1。 | 内核打印 `VFS: Mounted root (ext4 filesystem)` 后执行磁盘上的 `/sbin/init`。BusyBox init 保持 PID 1。 |
+| 怎样验证 | `awk '$2 == "/" {print}' /proc/mounts` 显示 `rootfs / rootfs`，说明内存根已可用。关机后其中的修改消失。 | 同一条命令显示 `/dev/root / ext4`。在 `/root` 写入的文件正常关机后保留在磁盘镜像中。 |
+
+第二轮没有传入 initramfs，因此内核必须在挂根前就能驱动 virtio 磁盘并读取 ext4。第一轮的 Alpine 内核直接挂盘时报 `unknown-block(0,0)`，第二轮改用了能直接挂根的 TuxBoot ARM64 内核。
+
+### 香橙派实例：进入 initramfs 后怎样查根分区
+
+香橙派把这两部分串了起来：先运行内存中的 `/init`，由它找到磁盘根分区、挂载并切换过去，再启动正式系统。意外出现 `(initramfs)` 提示符，说明早期用户空间已经能运行。仅凭这个提示符，还无法断定设备树、分区或 UUID 中的哪一项出了问题。
+
+1. 执行 `cat /proc/cmdline` 看预期目标。`root=UUID=...` 可能来自启动分区的 `extlinux/extlinux.conf`、`orangepiEnv.txt` 或 U-Boot 环境，由引导程序传入。
+2. 执行 `cat /proc/partitions` 和 `blkid` 看实际设备。截图里只有整盘 `/dev/mmcblk0`，其 `PTUUID` 标识 GPT 分区表；应与 `root=UUID=` 比较的是 ext4 超级块中的文件系统 `UUID`。如果参数写的是 `root=PARTUUID=`，则比较分区的 `PARTUUID`。
+3. 若根预期在这张卡上，却只看到整盘，先用 `dmesg | grep -Ei 'mmc|gpt|partition|I/O error|timeout'` 查分区扫描和读卡日志。等预期分区出现并能读出其文件系统 UUID，再核对启动配置。重新格式化根分区或混用两套镜像，都可能让配置仍引用旧 UUID。
+
+## 阶段5 用户空间初始化
+
+第二轮的 BusyBox init 读取 `/etc/inittab`，运行启动脚本，再通过 getty 拉起串口登录。看到 `disk-lab login:` 并成功登录，就是这轮实验的完成标志。登录后 `cat /proc/1/comm` 显示 `init`，`echo $$` 显示当前 shell 自己的 PID。实际产品还要按用途验收，例如采集板要等采集服务就绪。
+
+两轮都能在串口输入命令：控制台负责输入输出，shell 负责解释命令，内核继续调度进程。第一轮直接退出 PID 1 的 shell 会触发内核 panic，可以按 **Ctrl+A**、松开后按 **x** 退出 QEMU。第二轮使用 `poweroff` 正常关机，让磁盘写入完成。
